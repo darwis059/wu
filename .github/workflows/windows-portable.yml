@@ -68,9 +68,7 @@ jobs:
           Copy-Item "$conPtyDir/runtimes/win-x64/native/conpty.dll" $stage
           Copy-Item "$conPtyDir/build/native/runtimes/x64/OpenConsole.exe" "$stage/x64"
           Copy-Item "$conPtyDir/build/native/runtimes/arm64/OpenConsole.exe" "$stage/arm64"
-          Get-ChildItem $conPtyDir -File | Where-Object Name -Match 'license|notice' | ForEach-Object {
-            Copy-Item $_.FullName "$stage/licenses/ConPTY-$($_.Name)"
-          }
+          Invoke-WebRequest 'https://raw.githubusercontent.com/microsoft/terminal/v1.25.1912.0/LICENSE' -OutFile "$stage/licenses/Microsoft-ConPTY.txt"
 
           @'
           @echo off
