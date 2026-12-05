@@ -1,0 +1,99 @@
+name: Windows Portable
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      ZED_UPDATE_EXPLANATION: Download a new portable ZIP from this fork's GitHub Actions.
+      CARGO_PROFILE_RELEASE_FAST_DEBUG: "0"
+      CARGO_PROFILE_RELEASE_FAST_STRIP: symbols
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        run: |
+          rustup show
+          rustup target add x86_64-pc-windows-msvc
+          Set-Content crates/wu/RELEASE_CHANNEL -Value stable -NoNewline
+
+      - name: Generate third-party notices
+        run: ./script/generate-licenses.ps1
+
+      - name: Build Wu and its CLI
+        run: |
+          $devShell = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\2022\*\Common7\Tools\Launch-VsDevShell.ps1' |
+            Select-Object -First 1
+          if (!$devShell) { throw 'Visual Studio 2022 developer shell was not found' }
+          Push-Location
+          & $devShell.FullName -Arch amd64 -HostArch amd64
+          Pop-Location
+          $env:ZED_WORKSPACE = $env:GITHUB_WORKSPACE
+          $env:ZED_RELEASE_CHANNEL = 'stable'
+          $env:RELEASE_CHANNEL = 'stable'
+          cargo --config .cargo/bundle-config.toml build --locked --profile release-fast --package wu --package cli --target x86_64-pc-windows-msvc
+
+      - name: Stage portable files and Windows runtimes
+        run: |
+          $build = 'target/x86_64-pc-windows-msvc/release-fast'
+          $stage = 'portable'
+          New-Item -ItemType Directory -Path "$stage/bin","$stage/x64","$stage/arm64","$stage/licenses" | Out-Null
+          Copy-Item "$build/wu.exe" "$stage/Wu.exe"
+          Copy-Item "$build/cli.exe" "$stage/bin/wu.exe"
+          Copy-Item LICENSE-GPL,LICENSE-APACHE,assets/licenses.md -Destination "$stage/licenses"
+
+          $agsZip = Join-Path $env:RUNNER_TEMP 'ags.zip'
+          $agsDir = Join-Path $env:RUNNER_TEMP 'ags'
+          Invoke-WebRequest 'https://codeload.github.com/GPUOpen-LibrariesAndSDKs/AGS_SDK/zip/refs/tags/v6.3.0' -OutFile $agsZip
+          Expand-Archive $agsZip $agsDir
+          Copy-Item "$agsDir/AGS_SDK-6.3.0/ags_lib/lib/amd_ags_x64.dll" $stage
+          Copy-Item "$agsDir/AGS_SDK-6.3.0/ags_lib/LICENSE.txt" "$stage/licenses/AMD-AGS.txt"
+
+          $conPtyZip = Join-Path $env:RUNNER_TEMP 'conpty.zip'
+          $conPtyDir = Join-Path $env:RUNNER_TEMP 'conpty'
+          Invoke-WebRequest 'https://github.com/microsoft/terminal/releases/download/v1.25.1912.0/Microsoft.Windows.Console.ConPTY.1.25.260710002-preview.nupkg' -OutFile $conPtyZip
+          Expand-Archive $conPtyZip $conPtyDir
+          Copy-Item "$conPtyDir/runtimes/win-x64/native/conpty.dll" $stage
+          Copy-Item "$conPtyDir/build/native/runtimes/x64/OpenConsole.exe" "$stage/x64"
+          Copy-Item "$conPtyDir/build/native/runtimes/arm64/OpenConsole.exe" "$stage/arm64"
+          Get-ChildItem $conPtyDir -File | Where-Object Name -Match 'license|notice' | ForEach-Object {
+            Copy-Item $_.FullName "$stage/licenses/ConPTY-$($_.Name)"
+          }
+
+          @'
+          @echo off
+          start "" "%~dp0Wu.exe" --user-data-dir "%~dp0data" %*
+          '@ | Set-Content "$stage/Start Wu.cmd" -Encoding ascii
+
+          @"
+          Extract this ZIP to a writable folder and run Start Wu.cmd.
+          The launcher passes --user-data-dir to keep Wu's data and settings in the data folder here.
+          To use the CLI with the same profile, run bin\wu.exe --user-data-dir "<extracted folder>\data".
+          Source: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/tree/$env:GITHUB_SHA
+          "@ | Set-Content "$stage/README.txt" -Encoding utf8
+
+          $root = (Resolve-Path $stage).Path
+          Get-ChildItem $stage -File -Recurse | Sort-Object FullName | ForEach-Object {
+            $relative = [IO.Path]::GetRelativePath($root, $_.FullName).Replace('\', '/')
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $relative"
+          } | Set-Content "$stage/SHA256SUMS.txt" -Encoding ascii
+
+      - name: Upload portable ZIP
+        uses: actions/upload-artifact@v7
+        with:
+          name: Wu-windows-x64-portable
+          path: portable/
+          if-no-files-found: error
